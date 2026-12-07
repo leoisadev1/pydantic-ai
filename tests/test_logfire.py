@@ -6066,3 +6066,114 @@ def test_run_span_new_message_index(
     index = run_span.get('pydantic_ai.new_message_index')
     assert index == case.expected_index
     assert json.loads(run_span['pydantic_ai.all_messages'])[index or 0 :] == expected_tail
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_run_span_converts_each_message_once(capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The run span converts its history once, not again for the new messages it counts for the index.
+
+    Each conversion walks every tool result, which for a large one blocks the event loop.
+    """
+    converted: list[int] = []
+    convert = InstrumentationSettings.messages_to_otel_messages
+
+    def counting_convert(
+        self: InstrumentationSettings, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
+    ) -> list[Any]:
+        converted.extend(id(message) for message in messages)
+        return convert(self, messages, mcp_url_ids=mcp_url_ids)
+
+    monkeypatch.setattr(InstrumentationSettings, 'messages_to_otel_messages', counting_convert)
+    agent = Agent(FunctionModel(_answer), tools=[a_tool], capabilities=[Instrumentation()])
+    result = agent.run_sync('call a tool')
+    converted.clear()
+
+    result = agent.run_sync('call a tool', message_history=result.all_messages())
+
+    # A message is converted for the `chat` span it goes into, for the run span's `pydantic_ai.all_messages`,
+    # and to check the `chat` span's cached copy is not stale. The run's new messages used to be converted
+    # once more, to count them for `pydantic_ai.new_message_index`.
+    assert [converted.count(id(message)) for message in result.all_messages()] == snapshot([3, 3, 3, 3, 3, 4, 3, 2])
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+@pytest.mark.parametrize('on', ['class', 'instance'])
+def test_run_span_passes_an_override_the_whole_history(
+    on: Literal['class', 'instance'],
+    capfire: CaptureLogfire,
+    get_logfire_summary: Callable[[], LogfireSummary],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An override of `messages_to_otel_messages` still converts the run's whole history in one call."""
+
+    recorded: list[Any] = []
+
+    def first_message(
+        self: InstrumentationSettings, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
+    ) -> list[Any]:
+        # Refills one list, so the whole history's result has to be recorded before the tail is converted.
+        recorded[:] = InstrumentationSettings.messages_to_otel_messages(self, messages[:1], mcp_url_ids=mcp_url_ids)
+        return recorded
+
+    class FirstMessageSettings(InstrumentationSettings):
+        messages_to_otel_messages = first_message
+
+    settings = FirstMessageSettings() if on == 'class' else InstrumentationSettings()
+    if on == 'instance':
+        monkeypatch.setattr(settings, 'messages_to_otel_messages', first_message.__get__(settings))
+    agent = Agent(FunctionModel(_answer), capabilities=[Instrumentation(settings=settings)])
+    history = agent.run_sync('question 1').all_messages()
+    capfire.exporter.clear()
+
+    agent.run_sync('question 2', message_history=history)
+
+    run_span = get_logfire_summary().attributes[0]
+    assert json.loads(run_span['pydantic_ai.all_messages']) == snapshot(
+        [{'role': 'user', 'parts': [{'type': 'text', 'content': 'question 1'}]}]
+    )
+    assert 'pydantic_ai.new_message_index' not in run_span
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+def test_tool_result_walk_does_not_visit_plain_scalars(
+    capfire: CaptureLogfire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recording a tool result walks its containers, not each plain scalar in them.
+
+    A large result has far more scalars than containers, and the walk runs on the event loop.
+    """
+    from pydantic_ai import _instrumentation
+
+    walk = _instrumentation._replace_binary_content  # pyright: ignore[reportPrivateUsage]
+    calls = 0
+
+    def counting_walk(*args: Any, **kwargs: Any) -> object:
+        nonlocal calls
+        calls += 1
+        return walk(*args, **kwargs)
+
+    monkeypatch.setattr(_instrumentation, '_replace_binary_content', counting_walk)
+
+    def count_calls(rows: int, *, width: int = 1, nested: bool = False) -> int:
+        def a_tool() -> list[dict[str, Any]]:
+            scalars = [[i, f'v{i}', None, i / 2, True][i % 5] for i in range(width)]
+            row = {'values': scalars} if nested else {f'k{i}': scalar for i, scalar in enumerate(scalars)}
+            return [dict(row) for _ in range(rows)]
+
+        agent = Agent(
+            FunctionModel(_answer),
+            tools=[a_tool],
+            capabilities=[Instrumentation(settings=InstrumentationSettings(include_binary_content=False))],
+        )
+        nonlocal calls
+        calls = 0
+        agent.run_sync('call a tool')
+        return calls
+
+    # Wider rows add scalars, not containers, so the walk is called as often for them.
+    assert count_calls(3, width=8) == count_calls(3, width=1)
+    # Each row adds a call for each container in it, on every walk of the result: one for a flat row,
+    # two for a row holding a list.
+    per_flat_row = count_calls(4) - count_calls(3)
+    assert per_flat_row > 0
+    assert count_calls(4, nested=True) - count_calls(3, nested=True) == 2 * per_flat_row
